@@ -1,0 +1,69 @@
+#!/bin/bash
+# build-rpm: rebuild the UNSIGNED dnf/zypper tree of one suite from a directory of verified .rpm files.
+# Stateless: the output depends only on the .rpm files in --in, --suite and --date (byte for byte).
+#
+#   repo/build-rpm --suite stable|edge|test --date EPOCH --in DIR --out TREE [--keep N]
+#
+# Writes TREE/rpm/<suite>/Packages/<name>/<name>-<version>-<release>.<arch>.rpm (the newest N of
+# each name + architecture, default 3) and TREE/rpm/<suite>/repodata/ (createrepo_c, sha256,
+# gzip, no sqlite, revision = --date). The rpms stay UNSIGNED, byte for byte the ones the release
+# notice covers: dnf trusts them through the signed repomd.xml (repo_gpgcheck=1, gpgcheck=0).
+# Needs createrepo_c, which the laptop does not have: run it in a Kata guest (tests) or through
+# repo/in-container (a digest-pinned image; distribute.sh does that).
+set -euo pipefail
+export LC_ALL=C TZ=UTC
+here=$(cd "$(dirname "$0")" && pwd)
+die() { printf 'build-rpm: %s\n' "$*" >&2; exit 1; }
+
+suite='' date='' in='' out='' keep=3
+while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case $1 in
+        --suite) suite=$2 ;;
+        --date) date=$2 ;;
+        --in) in=$2 ;;
+        --out) out=$2 ;;
+        --keep) keep=$2 ;;
+        *) die "unknown argument $1" ;;
+    esac
+    shift 2
+done
+case $suite in stable | edge | test) ;; *) die "--suite must be stable, edge or test" ;; esac
+[[ $date =~ ^[1-9][0-9]{8,9}$ ]] || die "--date must be a Unix time in seconds"
+[[ $keep =~ ^[1-9]$ ]] || die "--keep must be 1-9"
+[ -d "$in" ] || die "--in $in is not a directory"
+[ -n "$out" ] || die "--out is required"
+[ ! -e "$out/rpm/$suite" ] || die "$out already holds an rpm tree: give an empty directory"
+for t in createrepo_c python3; do command -v "$t" > /dev/null || die "$t is not installed"; done
+
+repo=$out/rpm/$suite
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+shopt -s nullglob
+: > "$work/all"
+for f in "$in"/*.rpm; do
+    [ -f "$f" ] && [ ! -L "$f" ] || die "$f is not a regular file"
+    IFS=$'\t' read -r name evr arch < <(python3 -I "$here/lib/repotool.py" rpm-info "$f") || die "$f: cannot read its header"
+    [ "$name" != nfxd ] || die "$f: the package name nfxd is retired (the daemon is nutflixd since 0.1.5)"
+    printf '%s/%s\t%s\t%s\n' "$name" "$arch" "$evr" "$f" >> "$work/all"
+done
+python3 -I "$here/lib/repotool.py" keep rpm "$keep" < "$work/all" > "$work/kept"
+
+mkdir -p "$repo/Packages"
+while IFS= read -r f; do
+    IFS=$'\t' read -r name evr arch < <(python3 -I "$here/lib/repotool.py" rpm-info "$f") || die "$f: cannot read its header"
+    dest=$repo/Packages/$name/$name-${evr#*:}.$arch.rpm
+    [ ! -e "$dest" ] || die "two files map to $dest"
+    mkdir -p "$repo/Packages/$name"
+    cp "$f" "$dest"
+    chmod 0644 "$dest"
+    # createrepo_c records each file's mtime in primary.xml: pin it for a reproducible tree.
+    touch -d "@$date" "$dest"
+done < "$work/kept"
+
+createrepo_c --quiet --no-database --checksum sha256 --general-compress-type gz \
+    --revision "$date" --set-timestamp-to-revision --workers 1 "$repo"
+find "$repo/repodata" -type f -exec chmod 0644 {} +
+n=$(wc -l < "$work/kept")
+echo "build-rpm: $suite tree in $repo ($n packages, revision $date)"

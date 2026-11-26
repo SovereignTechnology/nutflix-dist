@@ -1,0 +1,25 @@
+#!/bin/bash
+# make-bundle: pack a tree's metadata (not its pool) and pool-sources.json into one tar.
+#
+#   repo/make-bundle --tree TREE --suite stable|edge|test --urls URLS.json --out BUNDLE.tar
+#
+# URLS.json is {"<sha256>": "<download URL>", ...} and must name every pool file. The tar is
+# reproducible (sorted, mtime = the Release Date, root-owned). A bundle made before sign-hook has
+# no signatures and alpha refuses it; distribute.sh and the edge workflow bundle after signing.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+die() { printf 'make-bundle: %s\n' "$*" >&2; exit 1; }
+tree='' suite='' urls='' out=''
+while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case $1 in
+        --tree) tree=$2 ;;
+        --suite) suite=$2 ;;
+        --urls) urls=$2 ;;
+        --out) out=$2 ;;
+        *) die "unknown argument $1" ;;
+    esac
+    shift 2
+done
+[ -d "$tree" ] && [ -f "$urls" ] && [ -n "$out" ] || die "usage: make-bundle --tree TREE --suite SUITE --urls URLS.json --out BUNDLE.tar"
+exec python3 -I "$here/lib/repotool.py" bundle "$tree" "$suite" "$urls" "$out"

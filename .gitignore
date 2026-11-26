@@ -1,0 +1,5 @@
+# build and test output
+/tree/
+/out/
+*.tar
+__pycache__/

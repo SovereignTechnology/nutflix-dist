@@ -1,0 +1,17 @@
+#!/bin/bash
+# gpg-signer: the reference signer for repo/sign-hook, used by the edge workflow and the tests.
+# (Stable is signed by the broker task instead; it follows the same contract.)
+#
+#   GNUPGHOME=<dir with the secret key> SIGNING_FPR=<primary fingerprint> gpg-signer clearsign|detach
+#
+# stdin: the bytes to sign. stdout: the armored result. SHA512, no passphrase prompt.
+set -euo pipefail
+die() { printf 'gpg-signer: %s\n' "$*" >&2; exit 2; }
+[[ ${SIGNING_FPR:-} =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ]] || die "SIGNING_FPR must be a full fingerprint (upper-case hex)"
+[ -d "${GNUPGHOME:-}" ] || die "GNUPGHOME must name the directory that holds the signing key"
+args=(--batch --no-tty --yes --armor --local-user "$SIGNING_FPR" --digest-algo SHA512 --output -)
+case ${1:-} in
+    clearsign) exec gpg "${args[@]}" --clearsign ;;
+    detach) exec gpg "${args[@]}" --detach-sign ;;
+    *) die "usage: gpg-signer clearsign|detach" ;;
+esac

@@ -1,0 +1,37 @@
+#!/bin/bash
+# in-container: run repo/build-rpm in the digest-pinned createrepo_c image (repo/container/), with
+# no network and the input read-only. distribute.sh uses it on the laptop, which has podman but
+# no createrepo_c. The image is built once (needs the network) and tagged by the Containerfile's
+# sha256, so a changed Containerfile is a new image.
+#
+#   repo/in-container build-rpm --suite SUITE --date EPOCH --in DIR --out TREE [--keep N]
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+die() { printf 'in-container: %s\n' "$*" >&2; exit 1; }
+command -v podman > /dev/null || die "podman is not installed"
+[ "${1:-}" = build-rpm ] || die "usage: in-container build-rpm --suite SUITE --date EPOCH --in DIR --out TREE"
+shift
+suite='' date='' in='' out='' keep=3
+while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case $1 in
+        --suite) suite=$2 ;;
+        --date) date=$2 ;;
+        --in) in=$2 ;;
+        --out) out=$2 ;;
+        --keep) keep=$2 ;;
+        *) die "unknown argument $1" ;;
+    esac
+    shift 2
+done
+[ -d "$in" ] || die "--in $in is not a directory"
+mkdir -p "$out"
+tag=localhost/nutflix-dist-createrepo:$(sha256sum < "$here/container/Containerfile" | cut -c1-16)
+if ! podman image exists "$tag"; then
+    podman build --pull=missing -t "$tag" -f "$here/container/Containerfile" "$here/container"
+fi
+# --userns=keep-id: the tree is written as you. The repo is mounted read-only, like the input.
+podman run --rm --network=none --read-only --tmpfs /tmp --cap-drop=all \
+    --security-opt=no-new-privileges --userns=keep-id \
+    -v "$here:/dist/repo:ro,Z" -v "$(cd "$in" && pwd):/in:ro,Z" -v "$(cd "$out" && pwd):/out:Z" \
+    "$tag" /dist/repo/build-rpm --suite "$suite" --date "$date" --in /in --out /out --keep "$keep"

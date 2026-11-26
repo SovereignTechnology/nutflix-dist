@@ -1,0 +1,98 @@
+#!/bin/bash
+# build-apt: rebuild the UNSIGNED apt tree of one suite from a directory of verified .deb files.
+# Stateless: the output depends only on the .deb files in --in, --suite and --date (byte for byte).
+#
+#   repo/build-apt --suite stable|edge|test --date EPOCH --in DIR --out TREE [--keep N]
+#
+# Writes TREE/pool/main/<package>/<package>_<version>_<arch>.deb (the newest N versions of each
+# package + architecture, default 3) and TREE/dists/<suite>/{Release, main/binary-{amd64,arm64}/
+# Packages{,.gz,.xz}}. No Valid-Until, on purpose (README "Trust model"). Signing is repo/sign-hook.
+set -euo pipefail
+export LC_ALL=C TZ=UTC
+here=$(cd "$(dirname "$0")" && pwd)
+die() { printf 'build-apt: %s\n' "$*" >&2; exit 1; }
+
+suite='' date='' in='' out='' keep=3
+while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case $1 in
+        --suite) suite=$2 ;;
+        --date) date=$2 ;;
+        --in) in=$2 ;;
+        --out) out=$2 ;;
+        --keep) keep=$2 ;;
+        *) die "unknown argument $1" ;;
+    esac
+    shift 2
+done
+case $suite in stable | edge | test) ;; *) die "--suite must be stable, edge or test" ;; esac
+[[ $date =~ ^[1-9][0-9]{8,9}$ ]] || die "--date must be a Unix time in seconds"
+[[ $keep =~ ^[1-9]$ ]] || die "--keep must be 1-9"
+[ -d "$in" ] || die "--in $in is not a directory"
+[ -n "$out" ] || die "--out is required"
+if [ -e "$out/pool" ] || [ -e "$out/dists" ]; then die "$out already holds an apt tree: give an empty directory"; fi
+for t in apt-ftparchive apt-sortpkgs dpkg-deb gzip xz python3; do
+    command -v "$t" > /dev/null || die "$t is not installed"
+done
+
+datestr=$(date -u -d "@$date" '+%a, %d %b %Y %H:%M:%S UTC')
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# 1. Read each package's name, version and architecture; keep the newest N of each.
+shopt -s nullglob
+: > "$work/all"
+for f in "$in"/*.deb; do
+    [ -f "$f" ] && [ ! -L "$f" ] || die "$f is not a regular file"
+    pkg=$(dpkg-deb -f "$f" Package)
+    ver=$(dpkg-deb -f "$f" Version)
+    arch=$(dpkg-deb -f "$f" Architecture)
+    [[ $pkg =~ ^[a-z0-9][a-z0-9+.-]{0,63}$ ]] || die "$f: bad package name"
+    [ "$pkg" != nfxd ] || die "$f: the package name nfxd is retired (the daemon is nutflixd since 0.1.5)"
+    [[ $ver =~ ^([0-9]+:)?[0-9][A-Za-z0-9.+~-]{0,63}$ ]] || die "$f: bad version $ver"
+    case $arch in amd64 | arm64 | all) ;; *) die "$f: architecture $arch is not amd64, arm64 or all" ;; esac
+    printf '%s/%s\t%s\t%s\n' "$pkg" "$arch" "$ver" "$f" >> "$work/all"
+done
+python3 -I "$here/lib/repotool.py" keep deb "$keep" < "$work/all" > "$work/kept"
+
+# 2. Copy them into the pool under their canonical names.
+mkdir -p "$out/pool/main"
+while IFS= read -r f; do
+    pkg=$(dpkg-deb -f "$f" Package)
+    ver=$(dpkg-deb -f "$f" Version)
+    arch=$(dpkg-deb -f "$f" Architecture)
+    dest=$out/pool/main/$pkg/${pkg}_${ver#*:}_$arch.deb
+    [ ! -e "$dest" ] || die "two files map to $dest"
+    mkdir -p "$out/pool/main/$pkg"
+    cp "$f" "$dest"
+    chmod 0644 "$dest"
+done < "$work/kept"
+
+# 3. The indexes: one Packages per architecture (arch "all" lands in both), sorted, compressed
+#    without timestamps, SHA256 only.
+hashes=(-o APT::FTPArchive::MD5=false -o APT::FTPArchive::SHA1=false -o APT::FTPArchive::SHA512=false)
+cd "$out"
+for a in amd64 arm64; do
+    d=dists/$suite/main/binary-$a
+    mkdir -p "$d"
+    apt-ftparchive "${hashes[@]}" --arch "$a" packages pool/main > "$work/Packages.$a"
+    apt-sortpkgs "$work/Packages.$a" > "$d/Packages"
+    gzip -9 -n -c "$d/Packages" > "$d/Packages.gz"
+    xz -9 -T1 -c "$d/Packages" > "$d/Packages.xz"
+done
+
+# 4. The Release file. Written outside dists/ first so it never lists itself.
+apt-ftparchive "${hashes[@]}" \
+    -o APT::FTPArchive::Release::Origin=Nutflix \
+    -o APT::FTPArchive::Release::Label=Nutflix \
+    -o APT::FTPArchive::Release::Suite="$suite" \
+    -o APT::FTPArchive::Release::Codename="$suite" \
+    -o APT::FTPArchive::Release::Date="$datestr" \
+    -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+    -o APT::FTPArchive::Release::Components=main \
+    -o APT::FTPArchive::Release::Description="Nutflix packages ($suite)" \
+    release "dists/$suite" > "$work/Release"
+mv "$work/Release" "dists/$suite/Release"
+chmod 0644 "dists/$suite/Release"
+n=$(wc -l < "$work/kept")
+echo "build-apt: $suite tree in $out ($n packages, Date $datestr)"

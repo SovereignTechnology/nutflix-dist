@@ -1,0 +1,61 @@
+#!/bin/bash
+# sign-hook: sign a built tree with a signer command passed in, then prove the signatures verify
+# against the PINNED key before anything leaves this machine.
+#
+#   repo/sign-hook --tree TREE --suite stable|edge|test --keyring KEYRING --fpr FPR [--fpr FPR]... -- SIGNER [ARG]...
+#
+# Signer contract (README "Sign-hook contract"): sign-hook runs `SIGNER [ARG]... MODE` three times,
+# MODE = clearsign or detach. stdin is exactly the bytes to sign, stdout must be the ASCII-armored
+# result (a cleartext-signed message, or a detached signature), SHA-2 digest, exit 0. It gets no
+# file names and must not write anything else. Writes:
+#   dists/<suite>/InRelease     clearsign of dists/<suite>/Release
+#   dists/<suite>/Release.gpg   detach of dists/<suite>/Release
+#   rpm/<suite>/repodata/repomd.xml.asc   detach of repomd.xml
+# Then alpha/pkg-pull verify-tree checks the whole tree (signatures by a pinned fingerprint, every
+# index and pool hash). On any failure the three signature files are removed and it exits 1.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+die() { printf 'sign-hook: %s\n' "$*" >&2; exit 1; }
+
+tree='' suite='' keyring=''
+fprs=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --) shift; break ;;
+        --tree | --suite | --keyring | --fpr)
+            [ $# -ge 2 ] || die "$1 needs a value"
+            case $1 in
+                --tree) tree=$2 ;;
+                --suite) suite=$2 ;;
+                --keyring) keyring=$2 ;;
+                --fpr) fprs+=(--fpr "$2") ;;
+            esac
+            shift 2 ;;
+        *) die "unknown argument $1 (the signer command goes after --)" ;;
+    esac
+done
+[ $# -ge 1 ] || die "no signer command after --"
+case $suite in stable | edge | test) ;; *) die "--suite must be stable, edge or test" ;; esac
+[ -f "$keyring" ] || die "--keyring $keyring is not a file"
+[ ${#fprs[@]} -gt 0 ] || die "give at least one --fpr"
+rel=$tree/dists/$suite/Release
+repomd=$tree/rpm/$suite/repodata/repomd.xml
+[ -f "$rel" ] || die "$rel is missing (run build-apt first)"
+[ -f "$repomd" ] || die "$repomd is missing (run build-rpm first)"
+outs=("$tree/dists/$suite/InRelease" "$tree/dists/$suite/Release.gpg" "$repomd.asc")
+rm -f "${outs[@]}"
+ok=0
+trap '[ "$ok" = 1 ] || rm -f "${outs[@]}" "${outs[0]}.new" "${outs[1]}.new" "${outs[2]}.new"' EXIT
+
+"$@" clearsign < "$rel" > "${outs[0]}.new" || die "the signer failed (clearsign Release)"
+"$@" detach < "$rel" > "${outs[1]}.new" || die "the signer failed (detach Release)"
+"$@" detach < "$repomd" > "${outs[2]}.new" || die "the signer failed (detach repomd.xml)"
+for f in "${outs[@]}"; do
+    [ -s "$f.new" ] || die "the signer wrote nothing for $(basename "$f")"
+    chmod 0644 "$f.new"
+    mv "$f.new" "$f"
+done
+python3 -I "$here/../alpha/pkg-pull" verify-tree "$tree" --suite "$suite" --keyring "$keyring" "${fprs[@]}" \
+    || die "the new signatures do not verify against the pinned key: removed them"
+ok=1
+echo "sign-hook: $suite signed and verified"

@@ -1,0 +1,29 @@
+# /etc/pkg-pull/pkg-pull.conf (root:root 0644). pkg-pull reads it; nothing in it is secret.
+
+[pull]
+# The served trees: <root>/<suite> is a symlink into <root>/.trees/, swapped atomically.
+root = /srv/pkg
+state = /var/lib/pkg-pull
+# The bundle URL and every pool URL must start with one of these (space separated).
+url_prefixes = https://github.com/SovereignTechnology/nutflix-dist/releases/download/
+               https://github.com/SovereignTechnology/nutflix-pear/releases/download/
+               https://github.com/SovereignTechnology/nutflix/releases/download/
+# Hosts a download may be redirected to (https only): GitHub's release asset storage.
+redirect_hosts = release-assets.githubusercontent.com objects.githubusercontent.com
+
+# One section per suite. A suite's keyring holds ONLY its own key (binary OpenPGP, `gpg --export`,
+# root:root 0644), and its fingerprints are the primary keys allowed to sign it. No fingerprint or
+# keyring may appear in two suites: pkg-pull refuses to start otherwise, so the edge key can never
+# sign stable.
+
+[suite:stable]
+bundle_url = https://github.com/SovereignTechnology/nutflix-dist/releases/download/stable-repo/nutflix-dist-stable.tar
+keyring = /etc/pkg-pull/keys/stable.pgp
+# git@sovtech.pro (from the broker task pkg-key-info, Phase 0). Placeholder until then: pkg-pull
+# refuses a value that is not a full fingerprint.
+fingerprints = STABLE-FINGERPRINT-GOES-HERE
+
+[suite:edge]
+bundle_url = https://github.com/SovereignTechnology/nutflix-dist/releases/download/edge-repo/nutflix-dist-edge.tar
+keyring = /etc/pkg-pull/keys/edge.pgp
+fingerprints = EDGE-FINGERPRINT-GOES-HERE

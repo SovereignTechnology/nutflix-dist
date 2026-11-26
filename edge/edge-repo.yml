@@ -1,0 +1,146 @@
+# DRAFT (not active): moves to .github/workflows/edge-repo.yml once keys/edge.{fpr,pgp} exist, the
+# `edge` environment holds EDGE_SIGNING_KEY, and the products publish edge packages (plan Phase 2).
+#
+# Every main push of a product (repository_dispatch from its CI) or a manual run rebuilds the edge
+# suite: the current edge tree (verified against the pinned edge key) + the product's new edge
+# packages, keep 3 per package + arch, signed by the edge-only key, published on the rolling
+# `edge-repo` release. alpha pulls it. This workflow can never sign stable: it has no suite input,
+# sign-edge.sh refuses every suite but edge, and the edge key is the only key it can reach.
+name: edge repo
+
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: product whose edge packages to add
+        type: choice
+        options: [nutflix-desktop, nfx]
+  repository_dispatch:
+    types: [edge-build]
+
+permissions: {}
+
+concurrency:
+  group: edge-repo
+  cancel-in-progress: false
+
+env:
+  EDGE_BUNDLE_URL: https://github.com/SovereignTechnology/nutflix-dist/releases/download/edge-repo/nutflix-dist-edge.tar
+  POOL_URL: https://github.com/SovereignTechnology/nutflix-dist/releases/download/edge-repo
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c gpgv xz-utils
+      - name: the current edge tree, verified against the pinned edge key
+        run: |
+          python3 -I alpha/pkg-pull fetch --suite edge --keyring keys/edge.pgp --fpr "$(tr -d '[:space:]' < keys/edge.fpr)" \
+            --bundle "$EDGE_BUNDLE_URL" --out "$RUNNER_TEMP/current" \
+            --url-prefix "$POOL_URL/" \
+            --redirect-host release-assets.githubusercontent.com --redirect-host objects.githubusercontent.com
+      - name: the product's new edge packages
+        env:
+          PRODUCT: ${{ inputs.product || github.event.client_payload.product }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$PRODUCT" in
+            nutflix-desktop) src=SovereignTechnology/nutflix-pear ;;
+            nfx) src=SovereignTechnology/nutflix ;;
+            *) echo "unknown product" >&2; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/new"
+          # TODO (Phase 2): the products' main-push builds publish edge .deb/.rpm on a rolling `edge`
+          # prerelease. TODO: `gh attestation verify` each file against the product's workflow.
+          gh release download edge -R "$src" -D "$RUNNER_TEMP/new" -p '*.deb' -p '*.rpm'
+      - name: build the edge suite (unsigned)
+        run: |
+          in="$RUNNER_TEMP/in"; mkdir -p "$in"
+          find "$RUNNER_TEMP/current/tree" "$RUNNER_TEMP/new" -type f \( -name '*.deb' -o -name '*.rpm' \) > "$RUNNER_TEMP/files"
+          while IFS= read -r f; do cp "$f" "$in/$(sha256sum < "$f" | cut -c1-64).${f##*.}"; done < "$RUNNER_TEMP/files"
+          # Edge pool files live on nutflix-dist's edge-repo release, named by their sha256.
+          python3 -I -c 'import json, os, sys; d = sys.argv[1]; print(json.dumps({n.split(".")[0]: sys.argv[2] + "/" + n for n in sorted(os.listdir(d))}, indent=1))' \
+            "$in" "$POOL_URL" > "$RUNNER_TEMP/urls.json"
+          date=$(date -u +%s)
+          repo/build-apt --suite edge --date "$date" --in "$in" --out "$RUNNER_TEMP/tree"
+          repo/build-rpm --suite edge --date "$date" --in "$in" --out "$RUNNER_TEMP/tree"
+          mkdir -p "$RUNNER_TEMP/out"
+          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/out/unsigned.tar" tree urls.json in
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: edge-unsigned
+          path: ${{ runner.temp }}/out/unsigned.tar
+          retention-days: 1
+
+  # The only job that sees the edge key: a read-only token (checkout), no third-party code after
+  # checkout, and nothing but this repo's scripts run once the key is imported.
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: edge
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: edge-unsigned
+          path: ${{ runner.temp }}
+      - name: sign (edge only)
+        env:
+          EDGE_SIGNING_KEY: ${{ secrets.EDGE_SIGNING_KEY }}
+        run: |
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/unsigned.tar"
+          edge/sign-edge.sh "$RUNNER_TEMP/tree" edge
+          repo/make-bundle --tree "$RUNNER_TEMP/tree" --suite edge --urls "$RUNNER_TEMP/urls.json" \
+            --out "$RUNNER_TEMP/nutflix-dist-edge.tar"
+          python3 -I alpha/pkg-pull check-bundle "$RUNNER_TEMP/nutflix-dist-edge.tar" --suite edge \
+            --keyring keys/edge.pgp --fpr "$(tr -d '[:space:]' < keys/edge.fpr)" --url-prefix "$POOL_URL/"
+          mkdir -p "$RUNNER_TEMP/out" && mv "$RUNNER_TEMP/nutflix-dist-edge.tar" "$RUNNER_TEMP/out/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: edge-signed
+          path: ${{ runner.temp }}/out/nutflix-dist-edge.tar
+          retention-days: 1
+
+  # Pool files first, the bundle last: alpha never sees a bundle whose pool is not up yet.
+  publish:
+    needs: [build, sign]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: edge-unsigned
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: edge-signed
+          path: ${{ runner.temp }}
+      - name: upload pool files, then the bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/unsigned.tar" in
+          have=$(gh release view edge-repo -R "$REPO" --json assets --jq '.assets[].name')
+          for f in "$RUNNER_TEMP"/in/*; do
+            n=$(basename "$f")
+            grep -qx "$n" <<< "$have" || gh release upload edge-repo "$f" -R "$REPO"
+          done
+          gh release upload edge-repo "$RUNNER_TEMP/nutflix-dist-edge.tar" --clobber -R "$REPO"
+          # TODO: delete pool assets no longer in the bundle (after alpha has pulled it).

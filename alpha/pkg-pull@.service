@@ -1,0 +1,54 @@
+# pkg-pull@<suite>.service: pull, verify and (only if everything checks) swap /srv/pkg/<suite>.
+# Install: README "alpha". Runs as the unprivileged user pkgpull, which owns /srv/pkg and nothing
+# else. It holds no key and no write credential; the pinned public keyrings are root-owned under
+# /etc/pkg-pull/keys/.
+[Unit]
+Description=Pull and verify the signed Nutflix package tree (%i)
+Documentation=https://github.com/SovereignTechnology/nutflix-dist#alpha
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pkgpull
+Group=pkgpull
+ExecStart=/usr/bin/python3 -I /usr/local/lib/pkg-pull/pkg-pull --config /etc/pkg-pull/pkg-pull.conf pull %i
+TimeoutStartSec=30min
+StateDirectory=pkg-pull
+StateDirectoryMode=0750
+ReadWritePaths=/srv/pkg
+UMask=0022
+
+# Sandbox.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# Downloads go to GitHub only (pkg-pull also checks the URL prefixes). Never private, CGNAT (100.64/10)
+# or link-local ranges. Loopback stays open for the local DNS stub: check alpha's resolver before go-live.
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10
+MemoryMax=1G
+TasksMax=32

@@ -1,0 +1,13 @@
+# pkg-pull@<suite>.timer: check for a new signed tree every 15 minutes.
+# Enable AND start it (an enabled timer is not scheduled until started), then assert
+# `systemctl list-timers pkg-pull@stable.timer` shows a real NEXT.
+[Unit]
+Description=Pull the signed Nutflix package tree (%i) every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

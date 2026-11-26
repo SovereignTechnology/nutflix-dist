@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""pkg-pull: install a signed Nutflix package tree, or refuse and leave the live tree alone.
+
+alpha holds no key and no write credentials. For one suite it fetches the newest bundle (signed apt
+and rpm metadata + pool-sources.json), verifies the signatures with gpgv against a keyring and
+fingerprints PINNED for that suite, fetches every pool file and checks it against the signed
+hashes, refuses a rollback (Release Date must be newer than the live tree's), and only then swaps
+<root>/<suite> to the new tree with one rename(2). Any failure: exit 1, live tree untouched.
+
+  pkg-pull [--config FILE] pull SUITE [--bundle FILE]
+      alpha's timer. --bundle takes a local bundle instead of the configured bundle_url.
+  pkg-pull verify-tree TREE --suite S --keyring K --fpr F [--fpr F]...
+      a signed tree with its pool, built locally (repo/sign-hook runs this after signing).
+  pkg-pull check-bundle BUNDLE --suite S --keyring K --fpr F [--fpr F]... [--url-prefix P]...
+      a bundle before upload: signatures, metadata and pool-sources.json, without downloading.
+  pkg-pull fetch --suite S --keyring K --fpr F [--fpr F]... --bundle URL|FILE --out DIR
+               [--url-prefix P]... [--redirect-host H]...
+      the current verified tree into DIR/tree and its pool-sources.json into DIR (distribute.sh).
+
+Python stdlib + gpgv only. README "How alpha's puller decides" explains every check.
+"""
+import calendar
+import configparser
+import fcntl
+import gzip
+import hashlib
+import json
+import lzma
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+SUITES = ("stable", "edge", "test")
+ARCHES = ("amd64", "arm64")
+FPR = re.compile(r"[0-9A-F]{40}|[0-9A-F]{64}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+DEB_PATH = re.compile(r"pool/main/[a-z0-9][a-z0-9+.-]{0,63}/[A-Za-z0-9][A-Za-z0-9+.~_-]{0,200}\.deb")
+RPM_HREF = re.compile(r"Packages/[A-Za-z0-9][A-Za-z0-9._+-]{0,127}/[A-Za-z0-9][A-Za-z0-9._+~^-]{0,200}\.rpm")
+REPODATA = re.compile(r"repodata/[0-9a-f]{64}-(primary|filelists|other)\.xml\.gz")
+GOOD_HASHES = ("8", "9", "10")  # OpenPGP hash ids: SHA256, SHA384, SHA512
+REFUSED_STATUS = ("BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY")
+MONTHS = {m: i for i, m in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
+DATE = re.compile(r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) "
+                  r"(\d{2}):(\d{2}):(\d{2}) (UTC|\+0000)")
+MAX_META = 64 << 20          # any one metadata file, decompressed
+MAX_BUNDLE = 256 << 20       # the whole bundle
+FUTURE_SLACK = 600           # a Date this far in the future is refused (it would block later releases)
+NS = {"repo": "http://linux.duke.edu/metadata/repo", "c": "http://linux.duke.edu/metadata/common"}
+
+
+class Refused(Exception):
+    pass
+
+
+def refuse(msg):
+    raise Refused(msg)
+
+
+def say(msg):
+    sys.stdout.write(f"pkg-pull: {msg}\n")
+    sys.stdout.flush()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_capped(path, cap=MAX_META):
+    with open(path, "rb") as f:
+        data = f.read(cap + 1)
+    if len(data) > cap:
+        refuse(f"{path} is larger than {cap} bytes")
+    return data
+
+
+# ---- signatures --------------------------------------------------------------------------
+
+def gpgv(keyring, fprs, sig, data=None):
+    """Verify `sig` (detached over `data`, or clearsigned when data is None) with gpgv against
+    the pinned keyring. Every signature in it must be good, by a pinned primary key, with a
+    SHA-2 digest. Returns the signed text of a clearsigned file."""
+    with tempfile.TemporaryDirectory(prefix="pkg-pull-gpgv-") as home:
+        out = os.path.join(home, "signed")
+        cmd = ["gpgv", "--homedir", home, "--status-fd", "1", "--keyring", os.path.abspath(keyring)]
+        cmd += [sig, data] if data is not None else ["--output", out, sig]
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        newsig, good, valid = 0, 0, []
+        for line in p.stdout.decode("utf-8", "replace").splitlines():
+            t = line.split()
+            if len(t) < 2 or t[0] != "[GNUPG:]":
+                continue
+            if t[1] in REFUSED_STATUS:
+                refuse(f"{os.path.basename(sig)}: {t[1]} (not signed by the pinned key)")
+            if t[1] == "NEWSIG":
+                newsig += 1
+            if t[1] == "GOODSIG":
+                good += 1
+            if t[1] == "VALIDSIG" and len(t) >= 11:
+                valid.append(((t[11] if len(t) > 11 else t[2]).upper(), t[9]))
+        if p.returncode != 0 or good == 0 or len(valid) != good or (newsig and newsig != good):
+            refuse(f"{os.path.basename(sig)}: the signature does not verify against the pinned keyring")
+        for primary, algo in valid:
+            if primary not in fprs:
+                refuse(f"{os.path.basename(sig)}: signed by {primary}, which is not pinned for this suite")
+            if algo not in GOOD_HASHES:
+                refuse(f"{os.path.basename(sig)}: weak digest algorithm {algo}")
+        if data is None:
+            return read_capped(out)
+    return None
+
+
+# ---- signed metadata ---------------------------------------------------------------------
+
+def parse_date(s):
+    m = DATE.fullmatch(s)
+    if not m or m.group(3) not in MONTHS:
+        refuse(f"malformed Release Date {s!r}")
+    _, d, mon, y, hh, mm, ss, _ = m.groups()
+    return calendar.timegm((int(y), MONTHS[mon], int(d), int(hh), int(mm), int(ss), 0, 0, 0))
+
+
+def deb822(text):
+    """Stanzas of a deb822 file as lists of (field, value); continuation lines join with \\n."""
+    stanzas, cur = [], []
+    for line in text.split("\n"):
+        if not line.strip():
+            if cur:
+                stanzas.append(cur)
+            cur = []
+        elif line[0] in " \t":
+            if not cur:
+                refuse("malformed deb822 continuation line")
+            cur[-1] = (cur[-1][0], cur[-1][1] + "\n" + line.strip())
+        else:
+            k, sep, v = line.partition(":")
+            if not sep or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", k):
+                refuse(f"malformed deb822 line {line[:60]!r}")
+            cur.append((k, v.strip()))
+    if cur:
+        stanzas.append(cur)
+    return stanzas
+
+
+def one_field(stanza, key):
+    vals = [v for k, v in stanza if k == key]
+    if len(vals) != 1:
+        refuse(f"the signed metadata needs exactly one {key} field")
+    return vals[0]
+
+
+class Meta:
+    """What the signed metadata says: the Date, the files it covers, and the pool."""
+    def __init__(self):
+        self.date = 0
+        self.release = b""
+        self.files = set()   # metadata paths (relative to the tree) that were verified
+        self.pool = {}       # pool path -> (size, sha256)
+
+    def add_pool(self, path, size, sha):
+        if path in self.pool and self.pool[path] != (size, sha):
+            refuse(f"{path} is listed twice with different hashes")
+        self.pool[path] = (size, sha)
+
+
+def check_file(tree, rel, size, sha):
+    p = os.path.join(tree, rel)
+    if os.path.islink(p) or not os.path.isfile(p):
+        refuse(f"{rel} is missing")
+    if os.path.getsize(p) != size or sha256_file(p) != sha:
+        refuse(f"{rel} does not match the signed metadata")
+
+
+def verify_apt(tree, suite, keyring, fprs, meta):
+    d = f"dists/{suite}"
+    rel_path = os.path.join(tree, d, "Release")
+    release = read_capped(rel_path)
+    gpgv(keyring, fprs, os.path.join(tree, d, "Release.gpg"), rel_path)
+    if gpgv(keyring, fprs, os.path.join(tree, d, "InRelease")) != release:
+        refuse("InRelease and Release do not carry the same signed text")
+    meta.release = release
+    meta.files |= {f"{d}/Release", f"{d}/Release.gpg", f"{d}/InRelease"}
+    stanzas = deb822(release.decode("utf-8"))
+    if len(stanzas) != 1:
+        refuse("Release must be one stanza")
+    r = stanzas[0]
+    want = {"Origin": "Nutflix", "Label": "Nutflix", "Suite": suite, "Codename": suite,
+            "Components": "main", "Architectures": " ".join(ARCHES)}
+    for k, v in want.items():
+        if one_field(r, k) != v:
+            refuse(f"Release {k} is {one_field(r, k)!r}, not {v!r}")
+    meta.date = parse_date(one_field(r, "Date"))
+    if meta.date > time.time() + FUTURE_SLACK:
+        refuse("Release Date is in the future")
+    listed = {}
+    for line in one_field(r, "SHA256").split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 3 or not HEX64.fullmatch(parts[0]) or not parts[1].isdigit():
+            refuse(f"malformed SHA256 line {line[:80]!r}")
+        if not re.fullmatch(r"main/binary-(amd64|arm64)/Packages(\.gz|\.xz)?", parts[2]):
+            refuse(f"Release lists an unexpected file {parts[2]!r}")
+        listed[parts[2]] = (int(parts[1]), parts[0])
+    for name, (size, sha) in listed.items():
+        check_file(tree, f"{d}/{name}", size, sha)
+        meta.files.add(f"{d}/{name}")
+    for arch in ARCHES:
+        base = f"main/binary-{arch}/Packages"
+        if base not in listed:
+            refuse(f"Release does not list {base}")
+        text = read_capped(os.path.join(tree, d, base))
+        for ext, opener in ((".gz", gzip.decompress), (".xz", lzma.decompress)):
+            if base + ext in listed and opener(read_capped(os.path.join(tree, d, base + ext))) != text:
+                refuse(f"{base}{ext} does not hold the same index as {base}")
+        for st in deb822(text.decode("utf-8")):
+            fn, size, sha = one_field(st, "Filename"), one_field(st, "Size"), one_field(st, "SHA256")
+            if not DEB_PATH.fullmatch(fn) or ".." in fn or not size.isdigit() or not HEX64.fullmatch(sha):
+                refuse(f"malformed Packages entry {fn[:80]!r}")
+            meta.add_pool(fn, int(size), sha)
+
+
+def verify_rpm(tree, suite, keyring, fprs, meta):
+    r = f"rpm/{suite}"
+    repomd_path = os.path.join(tree, r, "repodata", "repomd.xml")
+    gpgv(keyring, fprs, repomd_path + ".asc", repomd_path)
+    meta.files |= {f"{r}/repodata/repomd.xml", f"{r}/repodata/repomd.xml.asc"}
+    root = ET.fromstring(read_capped(repomd_path))
+    rev = root.findtext("repo:revision", namespaces=NS)
+    if rev != str(meta.date):
+        refuse(f"repomd.xml revision {rev!r} is not the Release Date {meta.date}")
+    primary = None
+    for data in root.findall("repo:data", NS):
+        href = data.find("repo:location", NS).get("href", "")
+        csum = data.find("repo:checksum", NS)
+        size = data.findtext("repo:size", namespaces=NS) or ""
+        if not REPODATA.fullmatch(href) or csum is None or csum.get("type") != "sha256":
+            refuse(f"repomd.xml lists an unexpected file {href[:80]!r}")
+        if not HEX64.fullmatch(csum.text or "") or not size.isdigit():
+            refuse(f"repomd.xml entry {href} is malformed")
+        check_file(tree, f"{r}/{href}", int(size), csum.text)
+        meta.files.add(f"{r}/{href}")
+        if data.get("type") == "primary":
+            primary = href
+    if primary is None:
+        refuse("repomd.xml has no primary data")
+    with open(os.path.join(tree, r, primary), "rb") as f:
+        xml = gzip.GzipFile(fileobj=f).read(MAX_META + 1)
+    if len(xml) > MAX_META:
+        refuse("primary.xml is too large")
+    for pkg in ET.fromstring(xml).findall("c:package", NS):
+        href = pkg.find("c:location", NS).get("href", "")
+        csum = pkg.find("c:checksum", NS)
+        size = pkg.find("c:size", NS).get("package", "")
+        if not RPM_HREF.fullmatch(href) or ".." in href or csum is None or csum.get("type") != "sha256" \
+                or not HEX64.fullmatch(csum.text or "") or not size.isdigit():
+            refuse(f"malformed primary.xml entry {href[:80]!r}")
+        meta.add_pool(f"{r}/{href}", int(size), csum.text)
+
+
+def verify_metadata(tree, suite, keyring, fprs):
+    meta = Meta()
+    verify_apt(tree, suite, keyring, fprs, meta)
+    verify_rpm(tree, suite, keyring, fprs, meta)
+    return meta
+
+
+def check_complete(tree, meta):
+    """Every file in the tree is verified metadata or a signed pool file, and nothing else."""
+    for dirpath, dirnames, filenames in os.walk(tree):
+        for name in dirnames + filenames:
+            p = os.path.join(dirpath, name)
+            if os.path.islink(p):
+                refuse(f"{os.path.relpath(p, tree)} is a symlink")
+        for name in filenames:
+            rel = os.path.relpath(os.path.join(dirpath, name), tree)
+            if rel not in meta.files and rel not in meta.pool:
+                refuse(f"{rel} is not covered by the signed metadata")
+
+
+# ---- the bundle --------------------------------------------------------------------------
+
+def bundle_members(suite):
+    s = re.escape(suite)
+    return [re.compile(p) for p in (
+        rf"dists/{s}/(Release|InRelease|Release\.gpg)",
+        rf"dists/{s}/main/binary-(amd64|arm64)/Packages(\.gz|\.xz)?",
+        rf"rpm/{s}/repodata/repomd\.xml(\.asc)?",
+        rf"rpm/{s}/{REPODATA.pattern}",
+        r"pool-sources\.json")]
+
+
+def extract_bundle(path, suite, dest):
+    """Regular files with expected names only, each written once; returns pool-sources.json."""
+    allowed = bundle_members(suite)
+    dirs = {"dists", f"dists/{suite}", f"dists/{suite}/main", "rpm", f"rpm/{suite}",
+            f"rpm/{suite}/repodata"} | {f"dists/{suite}/main/binary-{a}" for a in ARCHES}
+    total, sources = 0, None
+    try:
+        with tarfile.open(path, "r:") as tf:
+            for m in tf:
+                name = m.name
+                if m.isdir():
+                    if name.rstrip("/") not in dirs:
+                        refuse(f"unexpected directory {name!r} in the bundle")
+                    continue
+                if not m.isreg() or not any(p.fullmatch(name) for p in allowed):
+                    refuse(f"unexpected member {name!r} in the bundle")
+                total += m.size
+                if m.size > MAX_META or total > MAX_BUNDLE:
+                    refuse("the bundle is too large")
+                data = tf.extractfile(m).read()
+                if len(data) != m.size:
+                    refuse(f"{name} is truncated")
+                if name == "pool-sources.json":
+                    if sources is not None:
+                        refuse("pool-sources.json appears twice")
+                    sources = data
+                    continue
+                target = os.path.join(dest, name)
+                os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+    except (tarfile.TarError, EOFError) as e:
+        refuse(f"the bundle is not a readable tar ({e})")
+    except FileExistsError:
+        refuse("a bundle member appears twice")
+    if sources is None:
+        refuse("the bundle has no pool-sources.json")
+    return sources
+
+
+def check_sources(raw, suite, meta, prefixes):
+    """pool-sources.json is transport only: it must name exactly the signed pool, with the
+    signed hashes, at allowed URLs."""
+    try:
+        src = json.loads(raw)
+        files = src["files"]
+        ok = src["format"] == 1 and src["suite"] == suite and isinstance(files, dict)
+    except (ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        refuse("pool-sources.json is malformed or for another suite")
+    if set(files) != set(meta.pool):
+        missing, extra = sorted(set(meta.pool) - set(files)), sorted(set(files) - set(meta.pool))
+        refuse(f"pool-sources.json does not match the signed pool (missing {missing[:3]}, extra {extra[:3]})")
+    urls = {}
+    for path, e in files.items():
+        if not isinstance(e, dict) or (e.get("size"), e.get("sha256")) != meta.pool[path]:
+            refuse(f"pool-sources.json disagrees with the signed metadata on {path}")
+        url = e.get("url")
+        if not isinstance(url, str) or not url_allowed(url, prefixes):
+            refuse(f"the URL for {path} is not under an allowed prefix")
+        urls[path] = url
+    return urls
+
+
+# ---- transport ---------------------------------------------------------------------------
+
+def url_allowed(url, prefixes):
+    return any(url.startswith(p) for p in prefixes) and "\n" not in url and ".." not in url
+
+
+class Fetcher:
+    """HTTP(S) downloads under a size cap. A redirect may only go to https on an allowed host."""
+    def __init__(self, prefixes, redirect_hosts):
+        self.prefixes = prefixes
+        hosts = set(redirect_hosts)
+
+        class Redirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                u = urllib.parse.urlsplit(newurl)
+                if not (u.scheme == "https" and u.hostname in hosts) and not url_allowed(newurl, prefixes):
+                    refuse(f"refusing a redirect to {u.scheme}://{u.hostname}")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        self.opener = urllib.request.build_opener(Redirect)
+
+    def get(self, url, dest, cap):
+        if not url_allowed(url, self.prefixes):
+            refuse(f"{url} is not under an allowed prefix")
+        req = urllib.request.Request(url, headers={"User-Agent": "pkg-pull"})
+        n = 0
+        try:
+            with self.opener.open(req, timeout=60) as r, \
+                    os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    n += len(chunk)
+                    if n > cap:
+                        refuse(f"{url} is larger than expected")
+                    f.write(chunk)
+        except OSError as e:
+            refuse(f"cannot download {url}: {e}")
+        return n
+
+
+def materialize(tree, meta, urls, fetcher, reuse=None):
+    """Put every signed pool file into the tree: a hard link to the live copy when it still
+    verifies, otherwise a download. Each file is checked against the signed sha256."""
+    fetched = 0
+    for path, (size, sha) in sorted(meta.pool.items()):
+        dst = os.path.join(tree, path)
+        os.makedirs(os.path.dirname(dst), mode=0o755, exist_ok=True)
+        old = os.path.join(reuse, path) if reuse else None
+        if old and not os.path.islink(old) and os.path.isfile(old) and os.path.getsize(old) == size \
+                and sha256_file(old) == sha:
+            try:
+                os.link(old, dst)
+            except OSError:
+                shutil.copyfile(old, dst)
+        else:
+            fetcher.get(urls[path], dst, size)
+            fetched += 1
+        if os.path.getsize(dst) != size or sha256_file(dst) != sha:
+            refuse(f"{path} does not match the signed sha256")
+        os.chmod(dst, 0o444)
+    return fetched
+
+
+# ---- live tree and swap ------------------------------------------------------------------
+
+def live_tree(root, suite):
+    """The live tree's directory, or None. It must be our symlink into .trees/."""
+    link = os.path.join(root, suite)
+    if not os.path.lexists(link):
+        return None
+    if not os.path.islink(link):
+        refuse(f"{link} is not a symlink: refusing to replace it")
+    target = os.readlink(link)
+    if not re.fullmatch(rf"\.trees/{re.escape(suite)}-\d+-[0-9a-f]{{8}}", target):
+        refuse(f"{link} points at {target!r}, not at a tree of ours")
+    return os.path.join(root, target)
+
+
+def high_water(root, state, suite):
+    """The newest Date installed: the live Release, or the state file if that is newer."""
+    best, live_release = 0, None
+    live = live_tree(root, suite)
+    if live:
+        live_release = read_capped(os.path.join(live, "dists", suite, "Release"))
+        for st in deb822(live_release.decode("utf-8")):
+            best = parse_date(one_field(st, "Date"))
+    try:
+        with open(os.path.join(state, f"{suite}.date"), encoding="ascii") as f:
+            s = f.read().strip()
+        if re.fullmatch(r"\d{1,12}", s):
+            best = max(best, int(s))
+    except FileNotFoundError:
+        pass
+    return best, live_release, live
+
+
+def swap(root, state, suite, staged, date, previous):
+    trees = os.path.join(root, ".trees")
+    name = f"{suite}-{date}-{secrets.token_hex(4)}"
+    final = os.path.join(trees, name)
+    os.rename(staged, final)
+    os.chmod(final, 0o755)
+    tmp = os.path.join(root, f".{suite}.swap")
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(f".trees/{name}", tmp)
+    os.replace(tmp, os.path.join(root, suite))  # the atomic step
+    dfd = os.open(root, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    st = os.path.join(state, f"{suite}.date")
+    with open(st + ".tmp", "w", encoding="ascii") as f:
+        f.write(f"{date}\n")
+    os.replace(st + ".tmp", st)
+    # Keep the new tree and the one before it; remove older trees of this suite.
+    keep = {name, os.path.basename(previous) if previous else ""}
+    for entry in os.listdir(trees):
+        p = os.path.join(trees, entry)
+        if re.fullmatch(rf"{re.escape(suite)}-\d+-[0-9a-f]{{8}}", entry) and entry not in keep \
+                and not os.path.islink(p) and os.path.isdir(p):
+            shutil.rmtree(p)
+
+
+# ---- commands ----------------------------------------------------------------------------
+
+def load_config(path, suite):
+    cp = configparser.ConfigParser(interpolation=None)
+    if not cp.read(path):
+        refuse(f"cannot read {path}")
+    g = cp["pull"]
+    pins = {}
+    for sec in cp.sections():
+        if sec.startswith("suite:"):
+            s = sec[6:]
+            if s not in SUITES:
+                refuse(f"unknown suite section [{sec}]")
+            fprs = set(cp[sec]["fingerprints"].upper().split())
+            if not fprs or not all(FPR.fullmatch(f) for f in fprs):
+                refuse(f"[{sec}] fingerprints must be full OpenPGP fingerprints")
+            pins[s] = (cp[sec]["keyring"], fprs, cp[sec]["bundle_url"])
+    if suite not in pins:
+        refuse(f"no [suite:{suite}] in {path}")
+    # One key, one suite: an edge (or test) key can never be pinned for stable, and vice versa.
+    for a in pins:
+        for b in pins:
+            if a < b and (pins[a][1] & pins[b][1] or os.path.realpath(pins[a][0]) == os.path.realpath(pins[b][0])):
+                refuse(f"suites {a} and {b} share a key or keyring")
+    keyring, fprs, bundle_url = pins[suite]
+    return {"root": g["root"], "state": g["state"], "prefixes": g["url_prefixes"].split(),
+            "redirect_hosts": g.get("redirect_hosts", "").split(),
+            "keyring": keyring, "fprs": fprs, "bundle_url": bundle_url}
+
+
+def cmd_pull(cfg, suite, bundle_file):
+    root, state = cfg["root"], cfg["state"]
+    os.makedirs(os.path.join(root, ".trees"), mode=0o755, exist_ok=True)
+    os.makedirs(state, mode=0o750, exist_ok=True)
+    lock = open(os.path.join(state, f"{suite}.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    fetcher = Fetcher(cfg["prefixes"], cfg["redirect_hosts"])
+    trees = os.path.join(root, ".trees")
+    for entry in os.listdir(trees):  # a run killed half way leaves its staging directory
+        if entry.startswith(f".staging-{suite}-"):
+            shutil.rmtree(os.path.join(trees, entry))
+    staged = tempfile.mkdtemp(prefix=f".staging-{suite}-", dir=trees)
+    try:
+        bundle = bundle_file
+        if bundle is None:
+            bundle = os.path.join(staged, ".bundle")
+            fetcher.get(cfg["bundle_url"], bundle, MAX_BUNDLE)
+        tree = os.path.join(staged, "tree")
+        os.mkdir(tree, 0o755)
+        sources = extract_bundle(bundle, suite, tree)
+        meta = verify_metadata(tree, suite, cfg["keyring"], cfg["fprs"])
+        best, live_release, live = high_water(root, state, suite)
+        if meta.date == best and live_release == meta.release:
+            say(f"{suite} is up to date (Date {meta.date})")
+            return 0
+        if meta.date == best:
+            refuse(f"the bundle has the installed Date {best} but other content: two different trees signed for one Date")
+        if meta.date < best:
+            refuse(f"rollback: the bundle's Date {meta.date} is older than the installed {best}")
+        urls = check_sources(sources, suite, meta, cfg["prefixes"])
+        fetched = materialize(tree, meta, urls, fetcher, reuse=live)
+        check_complete(tree, meta)
+        swap(root, state, suite, tree, meta.date, live)
+        say(f"{suite} now serves Date {meta.date}: {len(meta.pool)} pool files ({fetched} downloaded)")
+        return 0
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+
+
+def cmd_verify_tree(tree, suite, keyring, fprs):
+    meta = verify_metadata(tree, suite, keyring, fprs)
+    for path, (size, sha) in meta.pool.items():
+        check_file(tree, path, size, sha)
+    check_complete(tree, meta)
+    say(f"{tree}: {suite} verifies (Date {meta.date}, {len(meta.pool)} pool files)")
+    return 0
+
+
+def cmd_check_bundle(bundle, suite, keyring, fprs, prefixes):
+    with tempfile.TemporaryDirectory(prefix="pkg-pull-check-") as tmp:
+        sources = extract_bundle(bundle, suite, tmp)
+        meta = verify_metadata(tmp, suite, keyring, fprs)
+        check_sources(sources, suite, meta, prefixes)
+        check_complete(tmp, _meta_only(meta))
+    say(f"{bundle}: {suite} bundle verifies (Date {meta.date}, {len(meta.pool)} pool files named)")
+    return 0
+
+
+def _meta_only(meta):
+    """The bundle holds metadata only: a pool file in it is an extra."""
+    m = Meta()
+    m.files = meta.files
+    return m
+
+
+def cmd_fetch(suite, keyring, fprs, bundle, out, prefixes, redirect_hosts):
+    if os.path.exists(out):
+        refuse(f"{out} already exists")
+    os.makedirs(out)
+    fetcher = Fetcher(prefixes, redirect_hosts)
+    path = bundle
+    if re.match(r"https?://", bundle):
+        path = os.path.join(out, "bundle.tar")
+        fetcher.get(bundle, path, MAX_BUNDLE)
+    tree = os.path.join(out, "tree")
+    os.mkdir(tree)
+    sources = extract_bundle(path, suite, tree)
+    meta = verify_metadata(tree, suite, keyring, fprs)
+    urls = check_sources(sources, suite, meta, prefixes)
+    materialize(tree, meta, urls, fetcher)
+    check_complete(tree, meta)
+    with open(os.path.join(out, "pool-sources.json"), "wb") as f:
+        f.write(sources)
+    with open(os.path.join(out, "date"), "w", encoding="ascii") as f:
+        f.write(f"{meta.date}\n")
+    say(f"{out}: {suite} Date {meta.date}, {len(meta.pool)} verified pool files")
+    return 0
+
+
+def main(argv):
+    args, opts = [], {"--config": ["/etc/pkg-pull/pkg-pull.conf"]}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--"):
+            if i + 1 >= len(argv):
+                refuse(f"{a} needs a value")
+            opts.setdefault(a, []).append(argv[i + 1])
+            if a == "--config":
+                opts[a] = [argv[i + 1]]
+            i += 2
+        else:
+            args.append(a)
+            i += 1
+    known = {"--config", "--bundle", "--suite", "--keyring", "--fpr", "--out", "--url-prefix", "--redirect-host"}
+    if not args or set(opts) - known:
+        refuse(__doc__.strip())
+    single = lambda k: (opts.get(k) or [None])[-1]  # noqa: E731
+    if args[0] == "pull" and len(args) == 2 and args[1] in SUITES:
+        return cmd_pull(load_config(single("--config"), args[1]), args[1], single("--bundle"))
+    suite, keyring = single("--suite"), single("--keyring")
+    fprs = {f.upper() for f in opts.get("--fpr", [])}
+    if suite not in SUITES or not keyring or not fprs or not all(FPR.fullmatch(f) for f in fprs):
+        refuse("give --suite, --keyring and at least one full --fpr")
+    if args[0] == "verify-tree" and len(args) == 2:
+        return cmd_verify_tree(args[1], suite, keyring, fprs)
+    if args[0] == "check-bundle" and len(args) == 2:
+        return cmd_check_bundle(args[1], suite, keyring, fprs, opts.get("--url-prefix", []))
+    if args[0] == "fetch" and len(args) == 1 and single("--bundle") and single("--out"):
+        return cmd_fetch(suite, keyring, fprs, single("--bundle"), single("--out"),
+                         opts.get("--url-prefix", []), opts.get("--redirect-host", []))
+    refuse(__doc__.strip())
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refused as e:
+        sys.stderr.write(f"pkg-pull: REFUSED: {e}\n")
+    except Exception as e:  # noqa: BLE001 - any surprise is a refusal, never a half-installed tree
+        sys.stderr.write(f"pkg-pull: FAILED: {type(e).__name__}: {e}\n")
+    sys.exit(1)
