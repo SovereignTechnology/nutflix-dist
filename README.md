@@ -98,7 +98,7 @@ Release fields: `Origin: Nutflix`, `Label: Nutflix`, `Suite` = `Codename` = the 
 `Components: main`, `Architectures: amd64 arm64`, `Date` = `--date`, SHA256 only (no MD5/SHA1/SHA512),
 no `Valid-Until`. repomd: sha256, gzip, no sqlite, `revision` = `--date`.
 
-The package name `nfxd` is retired (the daemon is `nutflixd` since 0.1.5): both builders refuse
+The package name `nfxd` is retired (the daemon is `nutflixd` since 0.2.0): both builders refuse
 it, so no suite can ever publish it.
 
 **Where createrepo_c runs:** tests run it in the Kata guest (Debian's `createrepo-c`). On the laptop,

@@ -45,7 +45,7 @@ shopt -s nullglob
 for f in "$in"/*.rpm; do
     [ -f "$f" ] && [ ! -L "$f" ] || die "$f is not a regular file"
     IFS=$'\t' read -r name evr arch < <(python3 -I "$here/lib/repotool.py" rpm-info "$f") || die "$f: cannot read its header"
-    [ "$name" != nfxd ] || die "$f: the package name nfxd is retired (the daemon is nutflixd since 0.1.5)"
+    [ "$name" != nfxd ] || die "$f: the package name nfxd is retired (the daemon is nutflixd since 0.2.0)"
     printf '%s/%s\t%s\t%s\n' "$name" "$arch" "$evr" "$f" >> "$work/all"
 done
 python3 -I "$here/lib/repotool.py" keep rpm "$keep" < "$work/all" > "$work/kept"
