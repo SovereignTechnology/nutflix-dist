@@ -420,14 +420,17 @@ refused "distribute.sh: unknown channel" env CHANNELS=repo,ftp "$ROOT/distribute
 check "  ... for that reason" grep -q 'unknown channel ftp' "$T/last.log"
 # The stable key is pinned now (2026-12-07), so the key-refusal path is gone; pin the next
 # gate instead: with a stub release-verify that refuses, distribute.sh must stop at the notice.
-mkdir -p "$T/wt/scripts"
+mkdir -p "$T/wt/scripts" "$T/bin"
 cat > "$T/wt/scripts/release-verify.mjs" <<'STUB'
 #!/usr/bin/env node
 console.error('release-verify: FAILED (stub)');
 process.exit(1);
 STUB
 chmod +x "$T/wt/scripts/release-verify.mjs"
-refused "distribute.sh: refuses when the notice does not verify" env NUTFLIX_PEAR_WT="$T/wt" "$ROOT/distribute.sh" nfx 0.1.5 "$T/notice"
+# gh may be absent (Kata guests): stub it so the tool check passes and the run reaches the notice.
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/gh"
+chmod +x "$T/bin/gh"
+refused "distribute.sh: refuses when the notice does not verify" env PATH="$T/bin:$PATH" NUTFLIX_PEAR_WT="$T/wt" "$ROOT/distribute.sh" nfx 0.1.5 "$T/notice"
 check "  ... for that reason" grep -q 'release-verify refused the notice' "$T/last.log"
 for c in snap flathub aur brew ghcr nix; do refused "channel stub $c exits non-zero" "$ROOT/channels/$c.sh" nfx 0.1.5 "$T"; done
 
