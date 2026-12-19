@@ -1,0 +1,26 @@
+#!/bin/bash
+# pkg-sign-stable-client: the stable suite's signer for repo/sign-hook. Release machine only.
+#
+#   broker/pkg-sign-stable-client <clearsign|detach>     # stdin = bytes to sign, stdout = armored
+#
+# Signs with the key pinned in keys/stable.fpr (the git@sovtech.pro ed25519 key — the one the
+# README designates for the stable suite) using this machine's GnuPG keyring. The secret key never
+# leaves the keyring; nothing here reads or transmits it.
+#
+# The key has a passphrase. Before running distribute.sh, unlock it once in this session, e.g.:
+#   printf '' | gpg --clearsign --local-user "$(cat keys/stable.fpr)" >/dev/null
+# (type the passphrase at the pinentry; gpg-agent caches it for the rest of the session, and
+# sign-hook's three calls reuse the cache). If the cache expired mid-run, re-run the line.
+#
+# Verification never trusts this path: sign-hook checks every signature against keys/stable.pgp
+# with the pinned fingerprint, and refuses the tree if any check fails.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+fpr=$(tr -d '[:space:]' < "$here/../keys/stable.fpr")
+[[ $fpr =~ ^[0-9A-F]{40}$ ]] || { echo "pkg-sign-stable-client: $here/../keys/stable.fpr is not a 40-hex fingerprint" >&2; exit 2; }
+case "${1:-}" in
+  clearsign) mode=--clearsign ;;
+  detach)    mode=--detach-sign ;;
+  *) echo "usage: pkg-sign-stable-client clearsign|detach" >&2; exit 2 ;;
+esac
+exec gpg --batch --yes --no-tty --armor --local-user "$fpr" --digest-algo SHA512 --output - "$mode"

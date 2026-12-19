@@ -418,8 +418,20 @@ refused "distribute.sh: no notice in the directory" "$ROOT/distribute.sh" nfx 0.
 mkdir -p "$T/notice" && echo '{}' > "$T/notice/release-event.json"
 refused "distribute.sh: unknown channel" env CHANNELS=repo,ftp "$ROOT/distribute.sh" nfx 0.1.5 "$T/notice"
 check "  ... for that reason" grep -q 'unknown channel ftp' "$T/last.log"
-refused "distribute.sh: no stable key pinned yet (keys/stable.fpr)" "$ROOT/distribute.sh" nfx 0.1.5 "$T/notice"
-check "  ... for that reason" grep -q 'keys/stable.fpr' "$T/last.log"
+# The stable key is pinned now (2026-12-07), so the key-refusal path is gone; pin the next
+# gate instead: with a stub release-verify that refuses, distribute.sh must stop at the notice.
+mkdir -p "$T/wt/scripts" "$T/bin"
+cat > "$T/wt/scripts/release-verify.mjs" <<'STUB'
+#!/usr/bin/env node
+console.error('release-verify: FAILED (stub)');
+process.exit(1);
+STUB
+chmod +x "$T/wt/scripts/release-verify.mjs"
+# gh/podman may be absent (Kata guests): stub them so the tool check passes and the run reaches
+# the notice step (nothing is ever executed: release-verify is stubbed to refuse).
+for t in gh podman apt-ftparchive; do printf '#!/bin/sh\nexit 0\n' > "$T/bin/$t"; chmod +x "$T/bin/$t"; done
+refused "distribute.sh: refuses when the notice does not verify" env PATH="$T/bin:$PATH" NUTFLIX_PEAR_WT="$T/wt" "$ROOT/distribute.sh" nfx 0.1.5 "$T/notice"
+check "  ... for that reason" grep -q 'release-verify refused the notice' "$T/last.log"
 for c in snap flathub aur brew ghcr nix; do refused "channel stub $c exits non-zero" "$ROOT/channels/$c.sh" nfx 0.1.5 "$T"; done
 
 printf '\nSUMMARY: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"

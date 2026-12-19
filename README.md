@@ -239,7 +239,9 @@ link-local ranges; loopback stays open for the DNS stub (check alpha's resolver 
 6. the channels named in `CHANNELS` (default `repo` only); every other channel is a TODO stub
    that exits 1.
 
-It refuses today because `keys/stable.{fpr,pgp}` and `broker/pkg-sign-stable-client` do not exist yet.
+`keys/stable.{fpr,pgp}` are in place (2026-12-07; the git@sovtech.pro ed25519 key, expiry 2028-11-20 — rotate before then) and
+`broker/pkg-sign-stable-client` signs with the local GnuPG keyring (the key must be unlocked in gpg-agent
+first — see the script's header). The stable suite is live from the first successful run.
 
 ## Edge
 
