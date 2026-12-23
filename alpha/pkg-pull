@@ -87,6 +87,28 @@ def read_capped(path, cap=MAX_META):
     return data
 
 
+def read_decompressed(path, opener, cap=None):
+    """Stream-decompress with gzip.GzipFile / lzma.LZMAFile, bounded at cap bytes."""
+    if cap is None:
+        cap = MAX_META
+    with open(path, "rb") as f:
+        with opener(f) as z:
+            data = z.read(cap + 1)
+    if len(data) > cap:
+        refuse(f"{path} is larger than {cap} bytes decompressed")
+    return data
+
+
+def parse_xml(data, what):
+    """Parse signed XML metadata, refusing DTD/entity declarations (defusedxml is not shipped)."""
+    if re.search(rb"<!(?:DOCTYPE|ENTITY)", data):
+        refuse(f"{what} has a DOCTYPE/ENTITY declaration")
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError as e:
+        refuse(f"{what} is not valid XML: {e}")
+
+
 # ---- signatures --------------------------------------------------------------------------
 
 def gpgv(keyring, fprs, sig, data=None):
@@ -223,8 +245,10 @@ def verify_apt(tree, suite, keyring, fprs, meta):
         if base not in listed:
             refuse(f"Release does not list {base}")
         text = read_capped(os.path.join(tree, d, base))
-        for ext, opener in ((".gz", gzip.decompress), (".xz", lzma.decompress)):
-            if base + ext in listed and opener(read_capped(os.path.join(tree, d, base + ext))) != text:
+        for ext, opener in ((".gz", lambda f: gzip.GzipFile(fileobj=f)),
+                            (".xz", lambda f: lzma.LZMAFile(f))):
+            if base + ext in listed \
+                    and read_decompressed(os.path.join(tree, d, base + ext), opener) != text:
                 refuse(f"{base}{ext} does not hold the same index as {base}")
         for st in deb822(text.decode("utf-8")):
             fn, size, sha = one_field(st, "Filename"), one_field(st, "Size"), one_field(st, "SHA256")
@@ -238,7 +262,7 @@ def verify_rpm(tree, suite, keyring, fprs, meta):
     repomd_path = os.path.join(tree, r, "repodata", "repomd.xml")
     gpgv(keyring, fprs, repomd_path + ".asc", repomd_path)
     meta.files |= {f"{r}/repodata/repomd.xml", f"{r}/repodata/repomd.xml.asc"}
-    root = ET.fromstring(read_capped(repomd_path))
+    root = parse_xml(read_capped(repomd_path), "repomd.xml")
     rev = root.findtext("repo:revision", namespaces=NS)
     if rev != str(meta.date):
         refuse(f"repomd.xml revision {rev!r} is not the Release Date {meta.date}")
@@ -257,11 +281,8 @@ def verify_rpm(tree, suite, keyring, fprs, meta):
             primary = href
     if primary is None:
         refuse("repomd.xml has no primary data")
-    with open(os.path.join(tree, r, primary), "rb") as f:
-        xml = gzip.GzipFile(fileobj=f).read(MAX_META + 1)
-    if len(xml) > MAX_META:
-        refuse("primary.xml is too large")
-    for pkg in ET.fromstring(xml).findall("c:package", NS):
+    xml = read_decompressed(os.path.join(tree, r, primary), lambda f: gzip.GzipFile(fileobj=f))
+    for pkg in parse_xml(xml, "primary.xml").findall("c:package", NS):
         href = pkg.find("c:location", NS).get("href", "")
         csum = pkg.find("c:checksum", NS)
         size = pkg.find("c:size", NS).get("package", "")
@@ -372,7 +393,41 @@ def check_sources(raw, suite, meta, prefixes):
 # ---- transport ---------------------------------------------------------------------------
 
 def url_allowed(url, prefixes):
-    return any(url.startswith(p) for p in prefixes) and "\n" not in url and ".." not in url
+    """Pool/bundle URL must be https (loopback http in tests), exact prefix host/port, under
+    the prefix path with no dot segments after percent-decoding."""
+    if not isinstance(url, str) or any(c in url for c in "\r\n\t"):
+        return False
+    try:
+        u = urllib.parse.urlsplit(url)
+        uport = u.port
+    except ValueError:
+        return False
+    if u.username is not None or u.password is not None or u.fragment:
+        return False
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    if u.scheme == "http" and u.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    path = urllib.parse.unquote(u.path)
+    if "\\" in path or any(seg in (".", "..") for seg in path.split("/")):
+        return False
+    default_port = {"http": 80, "https": 443}
+    for prefix in prefixes:
+        try:
+            p = urllib.parse.urlsplit(prefix)
+            pport = p.port
+        except ValueError:
+            continue
+        if p.scheme != u.scheme or (p.hostname or "").lower() != u.hostname.lower():
+            continue
+        if (pport or default_port.get(p.scheme)) != (uport or default_port.get(u.scheme)):
+            continue
+        base = urllib.parse.unquote(p.path)
+        if not base.endswith("/"):
+            base += "/"
+        if path.startswith(base):
+            return True
+    return False
 
 
 class Fetcher:
@@ -435,6 +490,23 @@ def materialize(tree, meta, urls, fetcher, reuse=None):
 
 
 # ---- live tree and swap ------------------------------------------------------------------
+
+def live_intact(live, meta):
+    """True when the live tree still has every signed file and no extra/symlinked ones."""
+    if live is None:
+        return False
+    try:
+        for rel in meta.files:
+            p = os.path.join(live, rel)
+            if os.path.islink(p) or not os.path.isfile(p):
+                return False
+        for path, (size, sha) in meta.pool.items():
+            check_file(live, path, size, sha)
+        check_complete(live, meta)
+        return True
+    except Refused:
+        return False
+
 
 def live_tree(root, suite):
     """The live tree's directory, or None. It must be our symlink into .trees/."""
@@ -548,18 +620,24 @@ def cmd_pull(cfg, suite, bundle_file):
         sources = extract_bundle(bundle, suite, tree)
         meta = verify_metadata(tree, suite, cfg["keyring"], cfg["fprs"])
         best, live_release, live = high_water(root, state, suite)
+        repair = False
         if meta.date == best and live_release == meta.release:
-            say(f"{suite} is up to date (Date {meta.date})")
-            return 0
-        if meta.date == best:
+            if live_intact(live, meta):
+                say(f"{suite} is up to date (Date {meta.date})")
+                return 0
+            repair = True
+        elif meta.date == best:
             refuse(f"the bundle has the installed Date {best} but other content: two different trees signed for one Date")
-        if meta.date < best:
+        elif meta.date < best:
             refuse(f"rollback: the bundle's Date {meta.date} is older than the installed {best}")
         urls = check_sources(sources, suite, meta, cfg["prefixes"])
         fetched = materialize(tree, meta, urls, fetcher, reuse=live)
         check_complete(tree, meta)
         swap(root, state, suite, tree, meta.date, live)
-        say(f"{suite} now serves Date {meta.date}: {len(meta.pool)} pool files ({fetched} downloaded)")
+        if repair:
+            say(f"{suite} repaired live tree at Date {meta.date}: {len(meta.pool)} pool files ({fetched} downloaded)")
+        else:
+            say(f"{suite} now serves Date {meta.date}: {len(meta.pool)} pool files ({fetched} downloaded)")
         return 0
     finally:
         shutil.rmtree(staged, ignore_errors=True)
