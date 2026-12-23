@@ -135,6 +135,8 @@ digest() { # the live tree of a suite: its link and every file's hash
 
 # ---- 1. units ----------------------------------------------------------------------------
 section "1 version order and package reading"
+check "pkg-pull refuses signed files that expand, XML with a DTD and odd pool URLs" \
+    python3 -I "$ROOT/tests/pkg-pull-limits.py"
 vc() { [ "$(python3 -I "$ROOT/repo/lib/repotool.py" vercmp "$1" "$2" "$3")" = "$4" ]; }
 check "rpm: 1.10 > 1.9" vc rpm 1.10 1.9 1
 check "rpm: 1.0~rc1 < 1.0" vc rpm 1.0~rc1 1.0 -1
