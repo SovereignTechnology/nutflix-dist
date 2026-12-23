@@ -1,0 +1,20 @@
+# Dependabot version updates. Weekly on Monday. This repo is shell + Python with no
+# package manifest; only the workflow action pins are ecosystem-managed.
+# Cooldown 7 days lets a hijacked publish get yanked first; security updates do not wait.
+
+version: 2
+
+updates:
+  - package-ecosystem: 'github-actions'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+      day: 'monday'
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'deps(actions)'
+    groups:
+      actions:
+        patterns: ['*']
+    cooldown:
+      default-days: 7
