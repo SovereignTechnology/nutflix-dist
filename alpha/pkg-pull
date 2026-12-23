@@ -46,6 +46,9 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 DEB_PATH = re.compile(r"pool/main/[a-z0-9][a-z0-9+.-]{0,63}/[A-Za-z0-9][A-Za-z0-9+.~_-]{0,200}\.deb")
 RPM_HREF = re.compile(r"Packages/[A-Za-z0-9][A-Za-z0-9._+-]{0,127}/[A-Za-z0-9][A-Za-z0-9._+~^-]{0,200}\.rpm")
 REPODATA = re.compile(r"repodata/[0-9a-f]{64}-(primary|filelists|other)\.xml\.gz")
+# What follows an allowed prefix: plain names and single slashes. No dot segments, and nothing a server
+# might read in its own way (%2e, ?, #, a backslash).
+URL_REST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~-]*(/[A-Za-z0-9][A-Za-z0-9._+~-]*)*")
 GOOD_HASHES = ("8", "9", "10")  # OpenPGP hash ids: SHA256, SHA384, SHA512
 REFUSED_STATUS = ("BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY")
 MONTHS = {m: i for i, m in enumerate(
@@ -79,12 +82,23 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def read_capped(path, cap=MAX_META):
-    with open(path, "rb") as f:
-        data = f.read(cap + 1)
-    if len(data) > cap:
-        refuse(f"{path} is larger than {cap} bytes")
+def read_capped(path, opener=open):
+    """At most MAX_META bytes of a file; with gzip.open or lzma.open, of what it expands to."""
+    with opener(path, "rb") as f:
+        data = f.read(MAX_META + 1)
+    if len(data) > MAX_META:
+        refuse(f"{path} is larger than {MAX_META} bytes")
     return data
+
+
+class NoDtd(ET.TreeBuilder):
+    """createrepo writes no DTD. One could define entities that expand a small file without end."""
+    def doctype(self, name, pubid, system):
+        refuse("the signed XML has a DTD")
+
+
+def read_xml(data):
+    return ET.fromstring(data, parser=ET.XMLParser(target=NoDtd()))
 
 
 # ---- signatures --------------------------------------------------------------------------
@@ -223,8 +237,8 @@ def verify_apt(tree, suite, keyring, fprs, meta):
         if base not in listed:
             refuse(f"Release does not list {base}")
         text = read_capped(os.path.join(tree, d, base))
-        for ext, opener in ((".gz", gzip.decompress), (".xz", lzma.decompress)):
-            if base + ext in listed and opener(read_capped(os.path.join(tree, d, base + ext))) != text:
+        for ext, opener in ((".gz", gzip.open), (".xz", lzma.open)):
+            if base + ext in listed and read_capped(os.path.join(tree, d, base + ext), opener) != text:
                 refuse(f"{base}{ext} does not hold the same index as {base}")
         for st in deb822(text.decode("utf-8")):
             fn, size, sha = one_field(st, "Filename"), one_field(st, "Size"), one_field(st, "SHA256")
@@ -238,7 +252,7 @@ def verify_rpm(tree, suite, keyring, fprs, meta):
     repomd_path = os.path.join(tree, r, "repodata", "repomd.xml")
     gpgv(keyring, fprs, repomd_path + ".asc", repomd_path)
     meta.files |= {f"{r}/repodata/repomd.xml", f"{r}/repodata/repomd.xml.asc"}
-    root = ET.fromstring(read_capped(repomd_path))
+    root = read_xml(read_capped(repomd_path))
     rev = root.findtext("repo:revision", namespaces=NS)
     if rev != str(meta.date):
         refuse(f"repomd.xml revision {rev!r} is not the Release Date {meta.date}")
@@ -257,11 +271,7 @@ def verify_rpm(tree, suite, keyring, fprs, meta):
             primary = href
     if primary is None:
         refuse("repomd.xml has no primary data")
-    with open(os.path.join(tree, r, primary), "rb") as f:
-        xml = gzip.GzipFile(fileobj=f).read(MAX_META + 1)
-    if len(xml) > MAX_META:
-        refuse("primary.xml is too large")
-    for pkg in ET.fromstring(xml).findall("c:package", NS):
+    for pkg in read_xml(read_capped(os.path.join(tree, r, primary), gzip.open)).findall("c:package", NS):
         href = pkg.find("c:location", NS).get("href", "")
         csum = pkg.find("c:checksum", NS)
         size = pkg.find("c:size", NS).get("package", "")
@@ -372,7 +382,7 @@ def check_sources(raw, suite, meta, prefixes):
 # ---- transport ---------------------------------------------------------------------------
 
 def url_allowed(url, prefixes):
-    return any(url.startswith(p) for p in prefixes) and "\n" not in url and ".." not in url
+    return any(p.endswith("/") and url.startswith(p) and URL_REST.fullmatch(url, len(p)) for p in prefixes)
 
 
 class Fetcher:
