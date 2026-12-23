@@ -176,19 +176,25 @@ edge pool files live on the `edge-repo` release, named `<sha256>.deb|.rpm`.
 
 1. **Config.** The suite's keyring and fingerprints must be set; no fingerprint or keyring may
    appear under two suites (refuse to start).
-2. **Fetch** the bundle from `bundle_url` (must start with an allowed prefix; redirects only to https
-   on `redirect_hosts`; 256 MiB cap) into a staging directory on the same filesystem.
+2. **Fetch** the bundle from `bundle_url` (an allowed prefix, which ends in `/`, and after it a plain
+   path: no `..`, `%`, `?` or `#`; redirects only to https on `redirect_hosts`; 256 MiB cap) into a
+   staging directory on the same filesystem.
 3. **Unpack** only expected names (the list above) as regular files, each once; anything else (a
    symlink, `../`, a pool file, a second copy) refuses. A truncated tar refuses.
 4. **Signatures** with `gpgv` against the suite's pinned keyring: `Release.gpg` over `Release`,
    `InRelease` (whose signed text must equal `Release` byte for byte), `repomd.xml.asc` over
    `repomd.xml`. Every signature must be good (no BADSIG/ERRSIG/EXPKEYSIG/REVKEYSIG), made by a
-   pinned **primary** fingerprint, with SHA-256/384/512.
+   pinned **primary** fingerprint, with SHA-256/384/512. An `InRelease` whose first line is not
+   exactly `-----BEGIN PGP SIGNED MESSAGE-----` refuses before `gpgv` sees it: `gpgv` writes out
+   what a compressed message expands to before it checks the signature.
 5. **Release fields**: Origin/Label Nutflix, Suite and Codename = the suite asked for, main,
    amd64 arm64, a well-formed Date not more than 10 minutes in the future.
 6. **Indexes**: every file Release lists must exist with its size and sha256; `Packages.gz/.xz`
    must decompress to exactly `Packages` (apt reads the .xz). repomd's revision must equal the
-   Release Date; every repodata file must match repomd's sha256.
+   Release Date; every repodata file must match repomd's sha256. Nothing is read past 64 MiB, also
+   after decompression, and XML with a DTD refuses. All pool files together may have a signed size
+   of 16 GiB at most. The disk must have room for up to three such pools per suite: the new tree,
+   the live one and the one before it.
 7. **Rollback**: the Date must be newer than both the live tree's Release and the last Date the
    puller installed (`/var/lib/pkg-pull/<suite>.date`). Same Date and identical Release = up to
    date, exit 0, nothing changes. Same Date, different Release = refuse.
