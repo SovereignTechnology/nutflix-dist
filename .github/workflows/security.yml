@@ -1,0 +1,132 @@
+# Security and supply-chain gates for every push, pull request and manual run.
+# Every third-party action is pinned by commit SHA; each job has minimal permissions.
+# The heavyweight apt/dnf/pkg-pull end-to-end suite (tests/run.sh) stays a Kata guest
+# run; here we lint the shell scripts, compile the Python ones and test the limits of pkg-pull.
+name: security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  shell:
+    name: scripts and pkg-pull limits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck + syntax
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(git ls-files | while IFS= read -r f; do
+            [ "$(head -c 2 -- "$f" 2>/dev/null || true)" = '#!' ] || continue
+            first=$(head -n 1 -- "$f" || true)
+            case "$first" in
+              *bash*|*/sh|*' sh'*) printf '%s\n' "$f" ;;
+            esac
+          done)
+          printf 'shell scripts:\n'; printf '  %s\n' "${scripts[@]}"
+          shellcheck -S warning "${scripts[@]}"
+          for f in "${scripts[@]}"; do bash -n -- "$f"; done
+      - name: Python scripts compile
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(git grep -lE '^#!.*python3')
+          printf 'Python scripts:\n'; printf '  %s\n' "${scripts[@]}"
+          python3 -m py_compile "${scripts[@]}"
+      # Needs no root and no network, unlike tests/run.sh.
+      - name: what pkg-pull refuses in signed metadata
+        run: python3 -I tests/pkg-pull-limits.py
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: gitleaks 8.30.1 (pinned, checksummed)
+        run: |
+          set -euo pipefail
+          curl --retry 5 --retry-all-errors -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+      # Both scans are needed. The files show what is there now. The commits show a secret that was
+      # added and then removed again: it is public all the same. First-parent diffs, because git log
+      # shows nothing of a merge commit by itself.
+      - name: every file
+        run: '"$RUNNER_TEMP/gitleaks" dir --redact --no-banner .'
+      - name: every commit
+        env:
+          # A pull request: its own commits. Everything else: the whole history.
+          RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || 'HEAD' }}
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="--diff-merges=first-parent $RANGE" .'
+
+  codeql:
+    name: codeql (python)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: python
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: '/language:python'
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: zizmor SARIF (all findings)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rc=0
+          uvx "zizmor@1.32.0" --format=sarif --color=never --no-progress . > zizmor.sarif || rc=$?
+          case "$rc" in 0 | 1[0-4]) ;; *) exit "$rc" ;; esac
+      - name: upload SARIF
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: zizmor.sarif
+          category: zizmor
+      - name: zizmor gate (medium and above)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uvx "zizmor@1.32.0" --format=plain --color=never --no-progress --min-severity=medium .
