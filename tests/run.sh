@@ -135,6 +135,8 @@ digest() { # the live tree of a suite: its link and every file's hash
 
 # ---- 1. units ----------------------------------------------------------------------------
 section "1 version order and package reading"
+check "pkg-pull unit: decompression cap, DTD refusal, URL rules" \
+    python3 -I "$ROOT/tests/pkgpull_unit.py" "$ROOT/alpha/pkg-pull"
 vc() { [ "$(python3 -I "$ROOT/repo/lib/repotool.py" vercmp "$1" "$2" "$3")" = "$4" ]; }
 check "rpm: 1.10 > 1.9" vc rpm 1.10 1.9 1
 check "rpm: 1.0~rc1 < 1.0" vc rpm 1.0~rc1 1.0 -1
@@ -233,6 +235,13 @@ L=$(digest stable)
 check "pull again: up to date" pull stable
 check "... said so" grep -q 'up to date' "$T/last.log"
 check "... and changed nothing" test "$(digest stable)" = "$L"
+# Up to date still re-verifies the live tree: a missing pool file and an extra file are repaired.
+POOL=/srv/pkg/stable/pool/main/nutflix/nutflix_0.1.4_amd64.deb
+rm -f "$POOL"; echo junk > /srv/pkg/stable/EXTRA
+check "pull again: damaged live tree is repaired" pull stable
+check "... said repaired" grep -q 'repaired live tree' "$T/last.log"
+check "... pool file restored" test -s "$POOL"
+check "... extra file removed" test ! -e /srv/pkg/stable/EXTRA
 
 # ---- 5. apt end to end -------------------------------------------------------------------
 section "5 apt install from the pulled tree"
@@ -316,6 +325,8 @@ python3 -I "$ROOT/tests/helpers.py" add "$T/v-good.tar" "$T/v-extra.tar" pool/ma
 expect_refused "an unexpected member" "$T/v-extra.tar"
 python3 -I "$ROOT/tests/helpers.py" set-url "$T/v-good.tar" "$T/v-url.tar" "http://169.254.169.254/latest/meta-data"
 expect_refused "a pool URL outside the allowed prefixes" "$T/v-url.tar" "allowed prefix"
+python3 -I "$ROOT/tests/helpers.py" set-url "$T/v-good.tar" "$T/v-urlenc.tar" "http://127.0.0.1:$P1/assets/%2e%2e/x"
+expect_refused "a pool URL with percent-encoded traversal" "$T/v-urlenc.tar" "allowed prefix"
 # The new 0.1.6 deb is the one file the live tree does not have: swap its bytes at the "GitHub" URL.
 new=$(sha256sum < "$T/tv-good/pool/main/nutflix/nutflix_0.1.6_amd64.deb" | cut -c1-64)
 cp "$T/remote/assets/$new.deb" "$T/asset.bak"
