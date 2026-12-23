@@ -49,6 +49,7 @@ REPODATA = re.compile(r"repodata/[0-9a-f]{64}-(primary|filelists|other)\.xml\.gz
 # What follows an allowed prefix: plain names and single slashes. No dot segments, and nothing a server
 # might read in its own way (%2e, ?, #, a backslash).
 URL_REST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~-]*(/[A-Za-z0-9][A-Za-z0-9._+~-]*)*")
+CLEARSIGNED = b"-----BEGIN PGP SIGNED MESSAGE-----\n"  # the first line of a clearsigned file
 GOOD_HASHES = ("8", "9", "10")  # OpenPGP hash ids: SHA256, SHA384, SHA512
 REFUSED_STATUS = ("BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY")
 MONTHS = {m: i for i, m in enumerate(
@@ -57,6 +58,7 @@ DATE = re.compile(r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) ([A-Z][a-z]{2}) (\d{4
                   r"(\d{2}):(\d{2}):(\d{2}) (UTC|\+0000)")
 MAX_META = 64 << 20          # any one metadata file, decompressed
 MAX_BUNDLE = 256 << 20       # the whole bundle
+MAX_POOL = 16 << 30          # all pool files of a tree together, by their signed sizes
 FUTURE_SLACK = 600           # a Date this far in the future is refused (it would block later releases)
 NS = {"repo": "http://linux.duke.edu/metadata/repo", "c": "http://linux.duke.edu/metadata/common"}
 
@@ -107,6 +109,13 @@ def gpgv(keyring, fprs, sig, data=None):
     """Verify `sig` (detached over `data`, or clearsigned when data is None) with gpgv against
     the pinned keyring. Every signature in it must be good, by a pinned primary key, with a
     SHA-2 digest. Returns the signed text of a clearsigned file."""
+    if data is None:
+        # gpgv writes out all that a compressed message expands to, and only then checks the signature.
+        # Cleartext cannot expand. The line end counts: gpgv skips a line that goes on after the dashes
+        # and takes the next header it finds.
+        with open(sig, "rb") as f:
+            if f.read(len(CLEARSIGNED)) != CLEARSIGNED:
+                refuse(f"{os.path.basename(sig)} is not a cleartext-signed message")
     with tempfile.TemporaryDirectory(prefix="pkg-pull-gpgv-") as home:
         out = os.path.join(home, "signed")
         cmd = ["gpgv", "--homedir", home, "--status-fd", "1", "--keyring", os.path.abspath(keyring)]
@@ -285,6 +294,8 @@ def verify_metadata(tree, suite, keyring, fprs):
     meta = Meta()
     verify_apt(tree, suite, keyring, fprs, meta)
     verify_rpm(tree, suite, keyring, fprs, meta)
+    if sum(size for size, _ in meta.pool.values()) > MAX_POOL:
+        refuse(f"the signed pool is larger than {MAX_POOL} bytes")
     return meta
 
 
